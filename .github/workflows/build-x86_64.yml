@@ -1,0 +1,96 @@
+name: Build FriendlyWrt x86-64 (Proxmox)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths:
+      - ".github/workflows/build-x86_64.yml"
+      - "config/x86_64.config"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: friendlywrt-x86_64-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build x86-64 UEFI image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout build configuration
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential clang flex bison g++ gawk gcc-multilib g++-multilib \
+            gettext git libncurses-dev libssl-dev python3-setuptools rsync swig \
+            unzip zlib1g-dev file wget curl ca-certificates ccache \
+            ecj fastjar java-propose-classpath libelf-dev qemu-utils
+
+      - name: Checkout FriendlyWrt source
+        run: |
+          git clone --depth 1 --branch master-v25.12 \
+            https://github.com/friendlyarm/friendlywrt.git openwrt
+          git -C openwrt rev-parse HEAD | tee friendlywrt-source-commit.txt
+
+      - name: Configure x86-64 for Proxmox
+        run: |
+          set -euo pipefail
+          cp config/x86_64.config openwrt/.config
+          make -C openwrt defconfig
+          echo "===== TARGET ====="
+          grep -E '^CONFIG_TARGET_(x86|x86_64)' openwrt/.config
+          echo "===== IMAGE OPTIONS ====="
+          grep -E '^CONFIG_(GRUB_EFI_IMAGES|TARGET_ROOTFS_EXT4FS|TARGET_ROOTFS_PARTSIZE|PACKAGE_luci)=' openwrt/.config
+
+      - name: Download sources
+        run: make -C openwrt download -j$(nproc)
+
+      - name: Compile FriendlyWrt
+        run: |
+          set -o pipefail
+          make -C openwrt -j$(nproc) || make -C openwrt -j1 V=s
+
+      - name: Verify generated UEFI image
+        id: image
+        run: |
+          set -euo pipefail
+          IMAGE=$(find openwrt/bin/targets/x86/64 -maxdepth 1 -type f -name '*combined-efi.img.gz' -print -quit)
+          if [ -z "$IMAGE" ]; then
+            echo "ERROR: combined UEFI disk image was not generated"
+            find openwrt/bin/targets/x86/64 -maxdepth 1 -type f -printf '%f\n' || true
+            exit 1
+          fi
+          cp "$IMAGE" FriendlyWrt-x86-64-Proxmox-UEFI.img.gz
+          sha256sum FriendlyWrt-x86-64-Proxmox-UEFI.img.gz | tee SHA256SUMS
+          echo "image=FriendlyWrt-x86-64-Proxmox-UEFI.img.gz" >> "$GITHUB_OUTPUT"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FriendlyWrt-x86-64-Proxmox-UEFI
+          path: |
+            FriendlyWrt-x86-64-Proxmox-UEFI.img.gz
+            SHA256SUMS
+            friendlywrt-source-commit.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: FriendlyWrt-x86-64-${{ github.run_number }}
+          name: FriendlyWrt x86-64 Proxmox build #${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          files: |
+            FriendlyWrt-x86-64-Proxmox-UEFI.img.gz
+            SHA256SUMS
+            friendlywrt-source-commit.txt
